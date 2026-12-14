@@ -1,9 +1,10 @@
 """Small tabular utilities for Exercise 2 (SAP TabPFN deployment).
 
-Request schema: https://help.sap.com/docs/sap-ai-core/generative-ai/tabpfn-3-5-plus
-SAP returns positional predictions, not RPT-style row IDs. Input order is retained.
+Predictions go through tabpfn-client's SAP AI Core estimators
+(`tabpfn_client.sap_ai_core`), which handle authentication, the request format
+and retries. API reference: https://help.sap.com/docs/sap-ai-core/generative-ai/tabpfn-3-5-plus
+Predictions are positional: they follow the row order of the query data.
 """
-import json
 import os
 from io import BytesIO
 from pathlib import Path
@@ -139,159 +140,90 @@ def regression_metrics(y_true, predictions):
     return pd.DataFrame.from_dict(result, orient="index").rename_axis("Model")
 
 
-def dataframe_to_json(frame):
-    """Column-oriented JSON data; pandas missing values become JSON null."""
-    if not frame.columns.is_unique or not all(isinstance(c, str) for c in frame.columns):
-        raise ValueError("Use unique string column names.")
-    numeric = frame.select_dtypes(include="number")
-    if np.isinf(numeric.to_numpy(dtype=float, na_value=np.nan)).any():
-        raise ValueError("Replace infinite features with missing values or finite values.")
-    records = json.loads(frame.to_json(orient="records", date_format="iso"))
-    return {column: [row[column] for row in records] for column in frame.columns}
-
-
-def build_payload(X_context, y_context, X_query, target_name, random_state=42, task_type="regression"):
-    """Build the SAP TabPFN schema, including known targets only in y_train."""
-    if not len(X_context) or not len(X_query) or not len(X_context.columns):
-        raise ValueError("Context and query must contain rows and features.")
-    if list(X_context.columns) != list(X_query.columns):
-        raise ValueError("Context and query columns must match in order.")
-    if target_name in X_context:
-        raise ValueError("Remove the target from feature columns.")
-    if task_type not in {"regression", "classification"}:
-        raise ValueError("Unknown task type.")
-    target = np.asarray(y_context, dtype=float if task_type == "regression" else object)
-    if target.shape != (len(X_context),) or pd.isna(target).any():
-        raise ValueError("Context requires one nonmissing target per row.")
-    if task_type == "regression" and not np.isfinite(target).all():
-        raise ValueError("Regression targets must be finite.")
-    if task_type == "classification":
-        target = target.astype(str)
-        if len(np.unique(target)) < 2:
-            raise ValueError("Classification context needs at least two classes.")
-    if isinstance(y_context, pd.Series) and not X_context.index.equals(y_context.index):
-        raise ValueError("Context features and target indices must align.")
-    return {"task_config": {"task": task_type, "predict_params": {"output_type": "mean" if task_type == "regression" else "preds"},
-                            "tabpfn_config": {"random_state": random_state}},
-            "x_train": dataframe_to_json(X_context),
-            "y_train": {target_name: target.tolist()},
-            "x_test": dataframe_to_json(X_query)}
-
-
-def _response_json(response):
-    response.raise_for_status()
-    body = response.json()
-    if not isinstance(body, dict):
-        raise RuntimeError("SAP returned an unexpected response; expected a JSON object.")
-    status = body.get("status")
-    if body.get("error") or (isinstance(status, dict) and status.get("code", 0) != 0):
-        raise RuntimeError("SAP returned an API error. Check deployment status and request configuration.")
-    return body
-
-
-def extract_predictions(body, expected_rows):
-    """Validate SAP's positional mean-output vector; never silently flatten matrices."""
-    if "prediction" not in body:
-        raise RuntimeError("SAP response is missing 'prediction'. Check the deployment and output_type.")
-    pred = np.asarray(body["prediction"], dtype=float)
-    if pred.shape != (expected_rows,) or not np.isfinite(pred).all():
-        raise RuntimeError("SAP predictions must be a finite vector with one value per query row.")
-    metadata = body.get("metadata", {})
-    if metadata.get("test_set_num_rows", expected_rows) != expected_rows:
-        raise RuntimeError("SAP response metadata does not match the query row count.")
-    return pred
-
-
-def _predict_batches(X_context, y_context, X_test, target_name, batch_size=100, random_state=42,
-                     output_type="mean", quantiles=None, task_type="regression"):
-    """Authenticate once and predict batches using the environment's SAP deployment.
+def sap_tabpfn_estimator(task="regression", random_state=42):
+    """A tabpfn-client estimator for the SAP TabPFN deployment configured in .env.
 
     Required: AICORE_AUTH_URL, AICORE_CLIENT_ID, AICORE_CLIENT_SECRET,
     BASE_DEPLOYMENT_URL (ending /v2/inference/deployments), TABPFN_DEPLOYMENT_ID.
-    AICORE_RESOURCE_GROUP defaults to 'default'. No live service is used at import.
+    AICORE_RESOURCE_GROUP defaults to 'default'. The client fetches and renews
+    the OAuth token itself. No live service is used until a predict call.
     """
-    if not isinstance(batch_size, int) or batch_size < 1 or not len(X_test):
-        raise ValueError("batch_size must be positive and test data nonempty.")
+    from tabpfn_client.sap_ai_core import TabPFNClassifier, TabPFNRegressor
+
+    if task not in {"regression", "classification"}:
+        raise ValueError("task must be 'regression' or 'classification'.")
     required = ("AICORE_AUTH_URL", "AICORE_CLIENT_ID", "AICORE_CLIENT_SECRET",
                 "BASE_DEPLOYMENT_URL", "TABPFN_DEPLOYMENT_ID")
     missing = [key for key in required if not os.getenv(key)]
     if missing:
         raise ValueError("Set these environment variables: " + ", ".join(missing))
-    auth_url = os.environ["AICORE_AUTH_URL"].rstrip("/")
-    if not auth_url.endswith("/oauth/token"):
-        auth_url += "/oauth/token"
-    url = (os.environ["BASE_DEPLOYMENT_URL"].rstrip("/") + "/" +
-           os.environ["TABPFN_DEPLOYMENT_ID"] + "/predict")
-    with requests.Session() as session:
-        token_response = _response_json(session.post(auth_url, data={
-            "grant_type": "client_credentials", "client_id": os.environ["AICORE_CLIENT_ID"],
-            "client_secret": os.environ["AICORE_CLIENT_SECRET"]}, timeout=60))
-        token = token_response.get("access_token")
-        if not token:
-            raise RuntimeError("SAP authentication response is missing an access token.")
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
-                   "AI-Resource-Group": os.getenv("AICORE_RESOURCE_GROUP", "default")}
-        batches = []
-        for start in range(0, len(X_test), batch_size):
-            query = X_test.iloc[start:start + batch_size]
-            payload = build_payload(X_context, y_context, query, target_name, random_state, task_type)
-            payload["task_config"]["predict_params"]["output_type"] = output_type
-            if quantiles is not None:
-                payload["task_config"]["predict_params"]["quantiles"] = list(quantiles)
-            body = _response_json(session.post(url, headers=headers, json=payload, timeout=300))
-            if "prediction" not in body:
-                raise RuntimeError("SAP response is missing 'prediction'.")
-            if body.get("metadata", {}).get("test_set_num_rows", len(query)) != len(query):
-                raise RuntimeError("SAP response metadata does not match the query row count.")
-            batches.append((body, query.index))
-    return batches
+    deployment_url = (os.environ["BASE_DEPLOYMENT_URL"].rstrip("/") + "/"
+                      + os.environ["TABPFN_DEPLOYMENT_ID"])
+    estimator = TabPFNRegressor if task == "regression" else TabPFNClassifier
+    return estimator(deployment_url=deployment_url, random_state=random_state)
 
 
-def predict_sap_tabpfn(X_context, y_context, X_test, target_name, batch_size=100, random_state=42):
-    """Return positional mean predictions from the SAP deployment configured in .env."""
-    batches = _predict_batches(X_context, y_context, X_test, target_name, batch_size, random_state)
-    return np.concatenate([extract_predictions(body, len(index)) for body, index in batches])
+def _check_inputs(X_context, y_context, X_query, task="regression"):
+    """Catch common data mistakes locally, before anything is sent to SAP."""
+    if not len(X_context) or not len(X_query) or not len(X_context.columns):
+        raise ValueError("Context and query must contain rows and features.")
+    if list(X_context.columns) != list(X_query.columns):
+        raise ValueError("Context and query columns must match in order.")
+    if isinstance(y_context, pd.Series) and not X_context.index.equals(y_context.index):
+        raise ValueError("Context features and target indices must align.")
+    target = np.asarray(y_context, dtype=float if task == "regression" else object)
+    if target.shape != (len(X_context),) or pd.isna(target).any():
+        raise ValueError("Context requires one nonmissing target per row.")
+    if task == "regression" and not np.isfinite(target).all():
+        raise ValueError("Regression targets must be finite.")
+    if task == "classification" and len(np.unique(target.astype(str))) < 2:
+        raise ValueError("Classification context needs at least two classes.")
 
 
-def predict_sap_tabpfn_quantiles(X_context, y_context, X_test, target_name,
-                                quantiles=(0.1, 0.5, 0.9), batch_size=100, random_state=42):
+def predict_sap_tabpfn(X_context, y_context, X_test, random_state=42):
+    """Return mean predictions from the SAP deployment, in X_test row order."""
+    _check_inputs(X_context, y_context, X_test)
+    model = sap_tabpfn_estimator("regression", random_state).fit(X_context, y_context)
+    pred = np.asarray(model.predict(X_test), dtype=float)
+    if pred.shape != (len(X_test),) or not np.isfinite(pred).all():
+        raise RuntimeError("SAP predictions must be a finite vector with one value per query row.")
+    return pred
+
+
+def predict_sap_tabpfn_quantiles(X_context, y_context, X_test,
+                                quantiles=(0.1, 0.5, 0.9), random_state=42):
     """Return a frame with one column per quantile, in X_test row order.
 
-    The TabPFN quantile convention is [quantile, query row]. SAP's public
-    documentation specifies the request but does not illustrate this response.
-    The expected shape is checked explicitly rather than guessing orientation.
+    The deployment returns quantiles as [quantile, query row]; the shape is
+    checked explicitly rather than guessing the orientation.
     """
     q = np.asarray(quantiles, dtype=float)
     if q.ndim != 1 or not len(q) or not np.isfinite(q).all() or not ((q > 0) & (q < 1)).all():
         raise ValueError("Quantiles must be probabilities strictly between zero and one.")
     if not (np.diff(q) > 0).all():
         raise ValueError("Quantiles must be unique and increasing.")
-    batches = _predict_batches(X_context, y_context, X_test, target_name, batch_size,
-                               random_state, "quantiles", q)
-    frames = []
-    for body, index in batches:
-        values = np.asarray(body["prediction"], dtype=float)
-        if values.shape != (len(q), len(index)) or not np.isfinite(values).all():
-            raise RuntimeError("Expected SAP quantile output with shape [quantiles, query rows].")
-        if (np.diff(values, axis=0) < 0).any():
-            raise RuntimeError("SAP returned crossing quantiles.")
-        frames.append(pd.DataFrame(values.T, index=index, columns=q))
-    return pd.concat(frames)
+    _check_inputs(X_context, y_context, X_test)
+    model = sap_tabpfn_estimator("regression", random_state).fit(X_context, y_context)
+    values = np.asarray(model.predict(X_test, output_type="quantiles", quantiles=q.tolist()), dtype=float)
+    if values.shape != (len(q), len(X_test)) or not np.isfinite(values).all():
+        raise RuntimeError("Expected SAP quantile output with shape [quantiles, query rows].")
+    if (np.diff(values, axis=0) < 0).any():
+        raise RuntimeError("SAP returned crossing quantiles.")
+    return pd.DataFrame(values.T, index=X_test.index, columns=q)
 
 
-def predict_sap_tabpfn_full(X_context, y_context, X_test, target_name, random_state=42):
-    """Return the full prediction dictionary for at most 400 query rows.
-
-    Full-output fields (borders/logits) follow the TabPFN client convention;
-    SAP's public page has no full-response example; verified live on 2026-10-01.
-    """
+def predict_sap_tabpfn_full(X_context, y_context, X_test, random_state=42):
+    """Return the full predictive distribution (borders/logits) for at most 400 query rows."""
     if not 1 <= len(X_test) <= 400:
         raise ValueError("SAP full distributions support 1–400 query rows per request.")
-    batches = _predict_batches(X_context, y_context, X_test, target_name, len(X_test),
-                               random_state, "full")
-    full = batches[0][0]["prediction"]
+    _check_inputs(X_context, y_context, X_test)
+    model = sap_tabpfn_estimator("regression", random_state).fit(X_context, y_context)
+    full = model.predict(X_test, output_type="full")
+    # tabpfn-client wraps the response dictionary in a 0-d object array.
+    if isinstance(full, np.ndarray) and full.ndim == 0:
+        full = full.item()
     if not isinstance(full, dict) or not {"borders", "logits"} <= full.keys():
-        raise RuntimeError("Expected full prediction fields 'borders' and 'logits'; inspect SAP's response schema.")
+        raise RuntimeError("Expected full prediction fields 'borders' and 'logits'.")
     borders, logits = np.asarray(full["borders"], dtype=float), np.asarray(full["logits"], dtype=float)
     if (borders.ndim != 1 or len(borders) < 2 or not np.isfinite(borders).all()
             or not (np.diff(borders) > 0).all() or logits.shape != (len(X_test), len(borders) - 1)):
@@ -443,22 +375,18 @@ def classification_metrics(y_true, predictions):
     return pd.DataFrame.from_dict(rows, orient="index").rename_axis("Model")
 
 
-def predict_sap_tabpfn_classification(X_context, y_context, X_test, target_name,
-                                      batch_size=100, random_state=42):
-    """Return class labels from SAP using task=classification and output_type=preds."""
-    batches = _predict_batches(X_context, y_context, X_test, target_name, batch_size,
-                               random_state, output_type="preds", task_type="classification")
-    predictions = []
-    classes = set(np.asarray(y_context, dtype=str))
-    for body, index in batches:
-        values = np.asarray(body["prediction"], dtype=object)
-        if values.shape != (len(index),) or pd.isna(values).any():
-            raise RuntimeError("Expected one nonmissing class label per query row.")
-        values = values.astype(str)
-        if not set(values) <= classes:
-            raise RuntimeError("SAP returned labels absent from the context.")
-        predictions.append(values)
-    return np.concatenate(predictions)
+def predict_sap_tabpfn_classification(X_context, y_context, X_test, random_state=42):
+    """Return class labels from the SAP deployment, in X_test row order."""
+    _check_inputs(X_context, y_context, X_test, task="classification")
+    labels = pd.Series(y_context).astype(str)
+    model = sap_tabpfn_estimator("classification", random_state).fit(X_context, labels)
+    values = np.asarray(model.predict(X_test), dtype=object)
+    if values.shape != (len(X_test),) or pd.isna(values).any():
+        raise RuntimeError("Expected one nonmissing class label per query row.")
+    values = values.astype(str)
+    if not set(values) <= set(labels):
+        raise RuntimeError("SAP returned labels absent from the context.")
+    return values
 
 
 class _BatchedShapPlan:
@@ -524,21 +452,20 @@ class _BatchedShapPlan:
         return explanation, expanded[offset:]
 
 
-def explain_sap_tabpfn(X_context, y_context, X_query, target_name,
+def explain_sap_tabpfn(X_context, y_context, X_query,
                        background_size=32, n_permutations=32, random_state=42):
-    """Explain one or several numeric regression rows in ONE SAP prediction request.
+    """Explain one or several numeric regression rows with ONE predict call.
 
     Returns (shap.Explanation, details). The context stays fixed. Hidden features
     are replaced by values from a reproducible context sample. All permutation
-    queries for ALL requested rows are deduplicated and sent together, using mean
-    output. OAuth authentication is separate from the single prediction request.
+    queries for ALL requested rows are deduplicated and predicted together, using
+    mean output (tabpfn-client splits the call if it exceeds SAP's request limits).
 
     Requires finite numeric features and shap==0.49.1. The fixed-budget query plan
     is independent of predictions; a verified replay preserves the estimator and
     background weights. Each row uses the same seed, so explaining it alone uses
     the same permutations. Attributions are approximate and not causal effects.
-    Large query plans are held in RAM; this helper raises rather than silently
-    splitting a plan exceeding the documented row/cell limits.
+    Large query plans are held in RAM.
     """
     import time
 
@@ -546,8 +473,7 @@ def explain_sap_tabpfn(X_context, y_context, X_query, target_name,
     if (not isinstance(background_size, int) or background_size < 1
             or not isinstance(n_permutations, int) or n_permutations < 1):
         raise ValueError("background_size and n_permutations must be positive integers.")
-    # Reuse the prediction payload's context, target and column validation.
-    build_payload(X_context, y_context, X_query.iloc[:1], target_name, random_state)
+    _check_inputs(X_context, y_context, X_query)
     for name, frame in (("Context", X_context), ("Query", X_query)):
         if not all(pd.api.types.is_numeric_dtype(dtype) for dtype in frame.dtypes):
             raise ValueError(f"{name} SHAP features must be numeric; encode categories explicitly.")
@@ -557,27 +483,18 @@ def explain_sap_tabpfn(X_context, y_context, X_query, target_name,
     plan = _BatchedShapPlan(X_query.astype(float), background.astype(float),
                             n_permutations, random_state)
     query = pd.DataFrame(plan.unique_rows, columns=X_context.columns)
-    # SAP's mean-output limits are distinct from its 400-row full-output limit.
-    context_rows, columns, query_rows = len(X_context), len(X_context.columns), len(query)
-    row_limit = 250000 if context_rows == 1000000 else 1000000
-    cells = context_rows * (columns + 1) + query_rows * columns
-    if context_rows > 1000000 or columns > 2000 or query_rows > row_limit or cells > 200000000:
-        raise ValueError("SHAP plan exceeds SAP request limits; reduce rows, background or permutations.")
+    query_rows = len(query)
     planning_seconds = time.perf_counter() - tick
     request_tick = time.perf_counter()
-    batches = _predict_batches(X_context, y_context, query, target_name,
-                               batch_size=query_rows, random_state=random_state)
+    prediction = predict_sap_tabpfn(X_context, y_context, query, random_state=random_state)
     request_seconds = time.perf_counter() - request_tick
-    if len(batches) != 1:
-        raise RuntimeError("Expected exactly one batched SHAP prediction request.")
-    prediction = extract_predictions(batches[0][0], query_rows)
     explanation, original_predictions = plan.reconstruct(prediction)
     residual = explanation.base_values + explanation.values.sum(axis=1) - original_predictions
-    details = {"prediction_requests": 1, "explained_rows": len(X_query),
+    details = {"explained_rows": len(X_query),
                "background_rows": len(background), "n_permutations": n_permutations,
                "planned_rows": len(plan.rows), "unique_query_rows": query_rows,
                "planning_seconds": planning_seconds,
-               "request_seconds_including_auth": request_seconds,
+               "predict_seconds": request_seconds,
                "total_seconds": time.perf_counter() - tick,
                "predictions": original_predictions, "additivity_residual": residual,
                "source_indices": X_query.index.tolist()}

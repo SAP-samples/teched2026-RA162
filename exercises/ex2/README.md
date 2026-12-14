@@ -1,12 +1,12 @@
 # Exercise 2 — TabPFN-3.5 Plus
 
-Predict Miami house prices with TabPFN-3.5 Plus through SAP AI Core, compare with a naïve median and XGBoost, then repeat with your own CSV. The [notebook](TabPFN_notebook_TechEd2026.ipynb) keeps the workflow concise; request handling and baseline implementations live in [helpers.py](helpers.py).
+Predict Miami house prices with TabPFN-3.5 Plus through SAP AI Core, compare with a naïve median and XGBoost, then repeat with your own CSV. The [notebook](TabPFN_notebook_TechEd2026.ipynb) keeps the workflow concise; baseline implementations and the TabPFN calls live in [helpers.py](helpers.py). TabPFN is called through the TabPFN Python client, [`tabpfn-client`](https://github.com/PriorLabs/tabpfn-client), whose `tabpfn_client.sap_ai_core` module provides scikit-learn style `TabPFNRegressor` and `TabPFNClassifier` estimators for an SAP AI Core deployment.
 
 ## Setup
 
 The same `.env` file within the `credentials` folder contains all the required credentials for this exercise. 
 
-The helper combines the base URL with the deployment ID. The notebook uses SAP authentication; it does not require a Prior Labs API token or a local GPU. You can run data preparation and the baselines without SAP credentials.
+The helper combines the base URL with the deployment ID and passes it to the client. The client gets and renews the SAP AI Core OAuth token from the `.env` credentials; no Prior Labs API token or local GPU is required. `tabpfn-client` is installed with `exercises/requirements.txt`. You can run data preparation and the baselines without SAP credentials.
 
 Open the [Python notebook](../ex2/TabPFN_notebook_TechEd2026.ipynb) in the `ex2` folder to get started.
 
@@ -18,12 +18,12 @@ Open the notebook and run its cells in order:
 2. Choose `SALE_PRC`, the sale price in US dollars, as the target. The dataset contains 13,776 rows and 15 input features; its parcel identifier has already been removed.
 3. Hold out 20% of rows with seed 42 and use up to `MAX_CONTEXT_ROWS = 1_000_000` training rows as context (all of them for this dataset).
 4. Fit the median and XGBoost baselines on that same context.
-5. Send context and test features to the SAP TabPFN deployment.
+5. Send context and test features to the SAP TabPFN deployment with `tabpfn_client.sap_ai_core.TabPFNRegressor`.
 6. Compare MAE, MAPE (%), and RMSE, then inspect the largest errors.
 7. Request 10th/50th/90th quantiles, plot central 80% predictive intervals, and visualize the full predictive distribution for one test home.
-8. Explain two individual house-price predictions with readable SHAP contribution charts; each cell sends all its perturbations in one batched request.
+8. Explain two individual house-price predictions with readable SHAP contribution charts; each cell predicts all its perturbations with one call.
 
-All methods use the same labelled context and held-out rows. XGBoost's preprocessing is fitted only on context data; its 300-tree configuration is fixed rather than tuned on the test set. TabPFN receives the original feature values. The 1,000,000-row cap matches the SAP TabPFN-3.5 Plus context limit and applies to both the regression and classification sections. Requests follow the [SAP TabPFN-3.5 Plus documentation](https://help.sap.com/docs/sap-ai-core/generative-ai/tabpfn-3-5-plus).
+All methods use the same labelled context and held-out rows. XGBoost's preprocessing is fitted only on context data; its 300-tree configuration is fixed rather than tuned on the test set. TabPFN receives the original feature values. The 1,000,000-row cap matches the SAP TabPFN-3.5 Plus context limit and applies to both the regression and classification sections. The deployment's request format is described in the [SAP TabPFN-3.5 Plus documentation](https://help.sap.com/docs/sap-ai-core/generative-ai/tabpfn-3-5-plus).
 
 MAE and RMSE are in US dollars; MAPE is displayed as a percentage. Zero targets are excluded from MAPE, which is undefined if every target is zero. Predictive intervals describe model uncertainty and do not guarantee empirical coverage. The full-output plot displays probability mass per bin and zooms to the central 99% of mass to keep extreme tail boundaries from hiding the distribution.
 
