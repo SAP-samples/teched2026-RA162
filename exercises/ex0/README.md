@@ -1,7 +1,7 @@
 # Getting Started on Tabular AI
 
 To access our tabular foundation models (SAP-RPT models, TabPFN models), there are 2 possible modes of consumption:
-1. Via direct API call to each model (Exercises 1 and 2)
+1. Via direct API call to each model (Exercise 1), or through the TabPFN Python client, `tabpfn-client` (Exercise 2)
 2. Via API call to the Tabular AI orchestration workflow (Exercise 3)
 
 Before starting on the exercises, you should first set up a virtual environment. Activate the virtual environment and then download all required libraries. Then, prepare the `.env` file with all required credentials before p
